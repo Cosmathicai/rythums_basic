@@ -30,11 +30,12 @@ def run_get_previous_day_high_low_and_today_open_for_all_configured_tickers():
     for ticker in tickers:
         instrument_key = ticker["instrument_key"]
         symbol = ticker["trading_symbol"]
-        result = get_previous_day_high_low_and_today_open(instrument_key,symbol)
+        instrument_mst_id = ticker['instrument_id'];
+        result = get_previous_day_high_low_and_today_open(instrument_key,symbol,instrument_mst_id)
         new_id, created_at = insert_level(result)
         print(f"Saved level id={new_id} at {created_at}")
 
-def get_previous_day_high_low_and_today_open(instrument_key, symbol):
+def get_previous_day_high_low_and_today_open(instrument_key, symbol,instrument_mst_id):
     """
     Fetch the previous trading day's high/low and today's opening price
     (open of the first 5-minute candle) using Upstox V3.
@@ -123,7 +124,7 @@ def get_previous_day_high_low_and_today_open(instrument_key, symbol):
 
     return {
         "exchange": "NSE",
-        "instrument_mst_id": "1",
+        "instrument_mst_id": instrument_mst_id,
         "trading_symbol": instrument_key,
         "previous_trading_date": previous_date.isoformat(),
         "previous_high": float(previous[2]),

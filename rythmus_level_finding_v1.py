@@ -63,7 +63,7 @@ def compute_levels(level: dict) -> dict:
         "is_active": True,
         "exchange": "NSE",
         "trading_symbol": lvl["trading_symbol"],
-        "instrument_mst_id" : "1"
+        "instrument_mst_id" : level['instrument_mst_id']
     }
 
 def compute_levels_raw(prev_high: float,

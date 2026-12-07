@@ -38,6 +38,7 @@ def fetch_enabled_tickers():
             instrument_key,
             instrument_type,
             subscription_mode,
+            instrument_id,
             enabled
         FROM ticker_config
         WHERE enabled = 1
