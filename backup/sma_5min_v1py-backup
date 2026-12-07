@@ -1,0 +1,339 @@
+
+import os
+import sys
+import logging
+from datetime import timedelta
+from zoneinfo import ZoneInfo
+
+import requests
+import pandas as pd
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# --------------------------------------------------
+# Configuration
+# --------------------------------------------------
+
+BASE_URL = "https://api.upstox.com/v3"
+INSTRUMENT_KEY = "NSE_INDEX|Nifty 50"
+
+INTERVAL_MINUTES = 5
+SMA_SHORT = 20
+SMA_LONG = 200
+
+IST = ZoneInfo("Asia/Kolkata")
+
+ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN")
+if not ACCESS_TOKEN:
+    raise RuntimeError(
+        "UPSTOX_ACCESS_TOKEN is missing from your .env file"
+    )
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+
+SESSION = requests.Session()
+SESSION.headers.update({
+    "Accept": "application/json",
+    "Authorization": f"Bearer {ACCESS_TOKEN}",
+})
+
+
+# --------------------------------------------------
+# API helper
+# --------------------------------------------------
+
+def get_candles(url: str) -> list:
+    """Fetch candles from an Upstox V3 candle endpoint."""
+    response = SESSION.get(url, timeout=15)
+
+    if not response.ok:
+        raise RuntimeError(
+            f"Upstox API error {response.status_code}: "
+            f"{response.text}"
+        )
+
+    payload = response.json()
+
+    if payload.get("status") != "success":
+        raise RuntimeError(f"Unexpected API response: {payload}")
+
+    return payload.get("data", {}).get("candles", [])
+
+
+# --------------------------------------------------
+# Fetch historical + current-day candles
+# --------------------------------------------------
+
+def fetch_5min_candles() -> pd.DataFrame:
+    """
+    Combine historical candles with today's intraday candles.
+    The long SMA needs at least 200 completed 5-minute candles.
+    """
+
+    now = pd.Timestamp.now(tz=IST)
+    today = now.date()
+
+    # About 10 trading sessions is generally enough for 200
+    # five-minute bars. Fetch extra calendar days for holidays.
+    from_date = today - timedelta(days=20)
+
+    historical_url = (
+        f"{BASE_URL}/historical-candle/"
+        f"{INSTRUMENT_KEY}/minutes/{INTERVAL_MINUTES}/"
+        f"{today.isoformat()}/{from_date.isoformat()}"
+    )
+
+    intraday_url = (
+        f"{BASE_URL}/historical-candle/intraday/"
+        f"{INSTRUMENT_KEY}/minutes/{INTERVAL_MINUTES}"
+    )
+
+    historical = get_candles(historical_url)
+    intraday = get_candles(intraday_url)
+
+    candles = historical + intraday
+
+    if not candles:
+        raise RuntimeError("Upstox returned no candles.")
+
+    columns = [
+        "timestamp",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "open_interest",
+    ]
+
+    df = pd.DataFrame(candles, columns=columns)
+
+    # Upstox candle timestamps are normally ISO-8601 timestamps
+    # including a timezone offset. Convert all to IST.
+    df["timestamp"] = pd.to_datetime(
+        df["timestamp"], errors="coerce", utc=True
+    ).dt.tz_convert(IST)
+
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna(subset=["timestamp", "close"])
+
+    # Historical and intraday results may overlap.
+    df = (
+        df.sort_values("timestamp")
+        .drop_duplicates(subset=["timestamp"], keep="last")
+        .reset_index(drop=True)
+    )
+
+    # A candle is completed only when its five-minute interval
+    # has ended. Do not treat a forming candle as a final close.
+    candle_end = (
+        df["timestamp"]
+        + pd.Timedelta(minutes=INTERVAL_MINUTES)
+    )
+
+    completed = df.loc[candle_end <= now].copy()
+    completed = completed.sort_values("timestamp").reset_index(drop=True)
+
+    if len(completed) < SMA_LONG:
+        raise RuntimeError(
+            f"Only {len(completed)} completed candles were fetched; "
+            f"{SMA_LONG} are required for SMA {SMA_LONG}. "
+            "Check the API response and date range."
+        )
+
+    return completed
+
+
+# --------------------------------------------------
+# Calculate completed-candle SMAs
+# --------------------------------------------------
+
+def calculate_smas(df: pd.DataFrame) -> dict:
+    """Calculate simple moving averages from completed candle closes."""
+
+    closes = df["close"]
+
+    sma20 = closes.rolling(window=SMA_SHORT).mean().iloc[-1]
+    sma200 = closes.rolling(window=SMA_LONG).mean().iloc[-1]
+
+    return {
+        "last_completed_timestamp": df["timestamp"].iloc[-1],
+        "last_completed_close": float(closes.iloc[-1]),
+        "sma20": float(sma20),
+        "sma200": float(sma200),
+    }
+
+
+# --------------------------------------------------
+# Optional current-price estimate
+# --------------------------------------------------
+
+def fetch_live_price() -> float:
+    """Fetch the latest available index quote."""
+
+    url = f"{BASE_URL}/market-quote/quotes"
+
+    response = SESSION.get(
+        url,
+        params={"instrument_key": INSTRUMENT_KEY},
+        timeout=15,
+    )
+
+    if not response.ok:
+        raise RuntimeError(
+            f"Quote API error {response.status_code}: {response.text}"
+        )
+
+    payload = response.json()
+    data = payload.get("data", {})
+
+    # Upstox quote response keys may be encoded instrument keys.
+    quote = data.get(INSTRUMENT_KEY)
+
+    if quote is None and data:
+        quote = next(iter(data.values()))
+
+    if not quote or quote.get("last_price") is None:
+        raise RuntimeError(
+            f"Could not find last_price in quote response: {payload}"
+        )
+
+    return float(quote["last_price"])
+
+
+def calculate_live_estimate(
+    df: pd.DataFrame,
+    live_price: float,
+) -> dict:
+    """
+    Estimate SMAs while the current five-minute candle is forming.
+
+    If a forming candle exists, replace its close with the live quote.
+    Otherwise, append a provisional current candle during market hours.
+
+    This estimate is not the same as a completed-candle SMA.
+    """
+
+    now = pd.Timestamp.now(tz=IST)
+    working = df.copy()
+
+    # NSE regular session: 09:15–15:30 IST, Monday–Friday.
+    # This is only a session-time guard; exchange holidays are
+    # not inferred here.
+    market_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    market_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
+
+    # if now.weekday() >= 5 or not (market_open <= now < market_close):
+    #     return {
+    #         "live_price": live_price,
+    #         "live_sma20_estimate": None,
+    #         "live_sma200_estimate": None,
+    #         "note": "Outside regular market hours; showing completed SMAs only.",
+    #     }
+
+    # Determine the start of the current 5-minute bucket.
+    minutes_from_midnight = now.hour * 60 + now.minute
+    bucket_minute = (
+        (minutes_from_midnight - 9 * 60 - 15)
+        // INTERVAL_MINUTES
+    ) * INTERVAL_MINUTES + 9 * 60 + 15
+
+    bucket_start = now.normalize() + pd.Timedelta(minutes=bucket_minute)
+
+    # Replace current candle close if present, otherwise append a
+    # provisional close. Keep only one row for the current bucket.
+    matches = working.index[working["timestamp"] == bucket_start]
+
+    if len(matches):
+        working.loc[matches[-1], "close"] = live_price
+    else:
+        provisional = {
+            "timestamp": bucket_start,
+            "open": live_price,
+            "high": live_price,
+            "low": live_price,
+            "close": live_price,
+            "volume": 0,
+            "open_interest": 0,
+        }
+        working = pd.concat(
+            [working, pd.DataFrame([provisional])],
+            ignore_index=True,
+        )
+
+    working = (
+        working.sort_values("timestamp")
+        .drop_duplicates(subset=["timestamp"], keep="last")
+        .reset_index(drop=True)
+    )
+
+    closes = working["close"]
+
+    return {
+        "live_price": live_price,
+        "live_sma20_estimate": float(
+            closes.tail(SMA_SHORT).mean()
+        ),
+        "live_sma200_estimate": float(
+            closes.tail(SMA_LONG).mean()
+        ),
+        "note": "Live estimates use the latest quote as the forming candle close.",
+    }
+
+
+# --------------------------------------------------
+# Main
+# --------------------------------------------------
+
+def main():
+    df = fetch_5min_candles()
+    result = calculate_smas(df)
+
+    print("\n===== NIFTY 50 — 5-MINUTE SMA =====")
+    print(f"Last completed candle : {result['last_completed_timestamp']}")
+    print(f"Last completed close  : {result['last_completed_close']:.2f}")
+    print(f"SMA 20 (completed)    : {result['sma20']:.2f}")
+    print(f"SMA 200 (completed)   : {result['sma200']:.2f}")
+
+    print("\n===== LAST 10 COMPLETED CANDLES =====")
+    print(
+        df[["timestamp", "open", "high", "low", "close"]]
+        .tail(10)
+        .to_string(index=False)
+    )
+
+    try:
+        live_price = fetch_live_price()
+        live = calculate_live_estimate(df, live_price)
+
+        print("\n===== LIVE ESTIMATE =====")
+        print(f"Latest quote          : {live['live_price']:.2f}")
+
+        if live["live_sma20_estimate"] is not None:
+            print(
+                f"Live SMA 20 estimate  : "
+                f"{live['live_sma20_estimate']:.2f}"
+            )
+            print(
+                f"Live SMA 200 estimate : "
+                f"{live['live_sma200_estimate']:.2f}"
+            )
+        else:
+            print(live["note"])
+
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        logging.warning("Live estimate unavailable: %s", exc)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        logging.exception("SMA calculation failed: %s", exc)
+        sys.exit(1)
