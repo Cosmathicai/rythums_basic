@@ -353,9 +353,9 @@ def _validate_inputs(sma_days: int, instrument_key: str, current_price: float) -
 
 
 def calculate_sma(
+    instrument_key: str,
     sma_days: int,
     timeframe: str,
-    instrument_key: str,
     current_price: float,
     *,
     mode: Union[CalculationMode, str] = CalculationMode.COMPLETED_CANDLES,

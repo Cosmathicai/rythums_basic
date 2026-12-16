@@ -75,8 +75,6 @@ FETCH_LATEST_TODAYS_SIGNAL_SQL = """
     SELECT *
     FROM level_signals
     WHERE trading_symbol = %s
-      AND created_at >= CURRENT_DATE
-      AND created_at <  CURRENT_DATE + INTERVAL '1 day'
     ORDER BY created_at DESC
     LIMIT 1;
 """

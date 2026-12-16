@@ -108,9 +108,9 @@ def find_the_trade_logic(live_price: float,
     result20 = {}
     try:
             result20 = calculate_sma(
+                instrument_key, 
                 sma_days=20,
-                timeframe="5m",
-                instrument_key="NSE_INDEX|Nifty 50",  # Reliance Industries
+                timeframe="5m", # Reliance Industries
                 current_price=live_price,                 # replace with a live LTP
                 mode=CalculationMode.COMPLETED_CANDLES,
             )
@@ -127,9 +127,9 @@ def find_the_trade_logic(live_price: float,
     result200 = {}
     try:
             result200 = calculate_sma(
+                instrument_key,  # Reliance Industries
                 sma_days=200,
                 timeframe="5m",
-                instrument_key="NSE_INDEX|Nifty 50",  # Reliance Industries
                 current_price=live_price,                 # replace with a live LTP
                 mode=CalculationMode.COMPLETED_CANDLES,
             )
@@ -142,8 +142,10 @@ def find_the_trade_logic(live_price: float,
     # ======================================================================
     #  Fetch Buy entry trade value from database #TODO Store the levels in cache in order to avoid database call on each single tick
     # ======================================================================
-    
+    print(" levels for today :: " ,instrument_key);
+
     levels =  fetch_todays_signal(instrument_key);
+    print(" levels for today :: " ,levels);
 
 
     # ======================================================================
@@ -198,4 +200,4 @@ def find_the_trade_logic(live_price: float,
 
 
 if __name__ == "__main__":
-    find_the_trade_logic(25750.50,"NSE_INDEX|Nifty 50")
+    find_the_trade_logic(25750.50,"NSE_INDEX|Nifty 50",'NSE_INDEX|Nifty 50')

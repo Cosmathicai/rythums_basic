@@ -52,6 +52,7 @@ def ts(ms=None):
 def handle_feed(instrument_key, feed):
     """Extract the interesting bits from one instrument's feed entry."""
     ltpc = None
+    print(f"[{ts()}] Feed for {instrument_key}: {json.dumps(feed)[:200]}")
 
     if "ltpc" in feed:                       # ltpc mode
         ltpc = feed["ltpc"]
