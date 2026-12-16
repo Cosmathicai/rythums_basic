@@ -22,6 +22,7 @@ from dotenv import load_dotenv
 import upstox_client
 
 from market_data_db_ops import fetch_enabled_tickers
+from trader_hunter_v1 import find_the_trade_logic
 load_dotenv()
 
 
@@ -46,15 +47,6 @@ def ts(ms=None):
     if ms:
         return datetime.fromtimestamp(int(ms) / 1000).strftime("%H:%M:%S")
     return datetime.now().strftime("%H:%M:%S")
-
-
-def find_the_trade_logic(ltp, instrument_key):
-    """
-    Called on every tick, e.g. find_the_trade_logic(25750.50, "NSE_INDEX|Nifty 50").
-    Replace this stub with your own strategy. Keep it fast: it runs on the
-    websocket thread, so slow work here will delay incoming ticks.
-    """
-    pass
 
 
 def handle_feed(instrument_key, feed):
@@ -86,6 +78,7 @@ def handle_feed(instrument_key, feed):
         # Run the strategy on every tick
         if ltpc.get("ltp") is not None:
             try:
+                print(f"[{ts()}] Entering find_the_trade_logic : {instrument_key}")
                 find_the_trade_logic(float(ltpc["ltp"]), instrument_key)
             except Exception as e:
                 print(f"[{ts()}] find_the_trade_logic error: {e}")
